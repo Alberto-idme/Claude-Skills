@@ -321,6 +321,7 @@ def cmd_describe(args) -> int:
         conn, cfg, limit=args.limit, collection=collection,
         shortcodes=getattr(args, "only_shortcodes", None),
         frames_per_video=args.frames, batch=args.batch, dry_run=args.dry_run,
+        workers=getattr(args, "workers", None),
     )
     if args.dry_run:
         return 0
@@ -808,6 +809,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="use the Batch API: half price, asynchronous")
     p.add_argument("--dry-run", action="store_true",
                    help="estimate cost without calling the API")
+    p.add_argument("--workers", type=int, default=6,
+                   help="in-flight API requests")
     p.set_defaults(func=cmd_describe)
 
     p = sub.add_parser("transcript",

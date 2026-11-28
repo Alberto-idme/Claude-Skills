@@ -726,6 +726,35 @@ $ ig-saved stats --collection japan
 `posts` above `in report` is the whole failure mode. Each stuck post names the
 stage to run next rather than just reporting that it is missing.
 
+## Performance, and three things not to try
+
+The stages that wait on the network — extraction, places, enrichment,
+description — run several requests at once (`--workers`, default 6). Requests
+go wide; **database reads and writes stay on the calling thread**, because a
+`sqlite3.Connection` belongs to the thread that opened it and a read from a
+worker raises `ProgrammingError`. The pool hands that back as a per-row error,
+so breaking this rule produces a run that reports "0 found, N failed" and
+looks merely unlucky rather than broken.
+
+What remains is dominated by OCR, at roughly **215 ms per frame** on four
+cores. Three plausible ways to speed it up were measured and are all worse:
+
+| Idea | Measured | Why |
+|---|---|---|
+| Seek to each sample point instead of decoding every frame | **4.5x slower** | Each seek flushes the decoder and re-decodes from the previous keyframe |
+| Downscale frames before OCR | no gain | RapidOCR resizes internally; input size barely matters |
+| OCR several frames in threads | **2x slower** at 4 workers | ONNX Runtime already saturates every core per inference |
+
+Decoding a 30-second clip costs about a second in total, so the frame sampling
+is not worth optimising either. The `min_change` filter is what keeps OCR
+cheap: it drops a sample whose thumbnail barely differs from the last one
+*yielded*, so a long static title card costs one OCR call rather than ten.
+
+Two more that look obvious and are not: prompt caching (the system prompts are
+170-280 tokens, under the 1024-token minimum cacheable prefix, so they would
+never cache) and the report's per-row queries (1,449 of them at full-archive
+scale, totalling 35 ms).
+
 ## Account safety
 
 The browser paths use undocumented endpoints and are against Instagram's Terms

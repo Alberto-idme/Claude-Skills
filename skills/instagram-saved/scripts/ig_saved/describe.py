@@ -17,7 +17,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from . import db, frames as frames_mod
+from . import db, frames as frames_mod, parallel
 from .config import Config
 
 MODEL = "claude-opus-5"
@@ -83,6 +83,7 @@ def run_all(
     limit: int | None = None,
     collection: str | None = None,
     shortcodes: list[str] | None = None,
+    workers: int | None = None,
     frames_per_video: int = 4,
     batch: bool = False,
     dry_run: bool = False,
@@ -110,7 +111,7 @@ def run_all(
 
     if batch:
         return _run_batch(conn, client, rows, frames_per_video)
-    return _run_serial(conn, client, rows, frames_per_video)
+    return _run_serial(conn, client, rows, frames_per_video, workers)
 
 
 def _request_content(path: Path, frames_per_video: int) -> list[dict] | None:
@@ -120,32 +121,51 @@ def _request_content(path: Path, frames_per_video: int) -> list[dict] | None:
     return blocks + [{"type": "text", "text": PROMPT.format(n=len(blocks))}]
 
 
-def _run_serial(conn, client, rows, frames_per_video: int) -> dict:
+def _run_serial(conn, client, rows, frames_per_video: int,
+                workers: int | None = None) -> dict:
+    """One request per video, several in flight.
+
+    Named for the Batch API it contrasts with, not for how it runs: `--batch`
+    trades latency for half the price, this path answers immediately.
+
+    Keyframe decoding stays on this thread alongside the writes. It is local
+    CPU work that would contend rather than overlap, and the connection it
+    writes through belongs to this thread — a read or write from a worker
+    raises ProgrammingError, which the pool would hand back as a tidy per-row
+    failure rather than a crash.
+    """
     counts = {"described": 0, "skipped": 0, "failed": 0}
 
-    for n, row in enumerate(rows, 1):
+    prepared = []
+    for row in rows:
         path = Path(row["local_path"])
         if not path.exists():
             counts["skipped"] += 1
             continue
+        content = _request_content(path, frames_per_video)
+        if not content:
+            db.save_description(conn, media_id=row["id"],
+                                shortcode=row["shortcode"], text="",
+                                model=MODEL, frames=0, status="no_frames")
+            counts["skipped"] += 1
+            continue
+        prepared.append((row, content))
 
-        try:
-            content = _request_content(path, frames_per_video)
-            if not content:
-                db.save_description(conn, media_id=row["id"],
-                                    shortcode=row["shortcode"], text="",
-                                    model=MODEL, frames=0, status="no_frames")
-                counts["skipped"] += 1
-                continue
+    def call(item):
+        return client.messages.create(
+            model=MODEL,
+            max_tokens=16000,
+            system=SYSTEM,
+            messages=[{"role": "user", "content": item[1]}],
+        )
 
-            message = client.messages.create(
-                model=MODEL,
-                max_tokens=16000,
-                system=SYSTEM,
-                messages=[{"role": "user", "content": content}],
-            )
-        except Exception as exc:  # noqa: BLE001 - keep going through the archive
-            print(f"  [{n}/{len(rows)}] {row['shortcode']}: {exc}", file=sys.stderr)
+    done = 0
+    for item, message, error in parallel.imap(
+            call, prepared, workers=workers or parallel.DEFAULT_WORKERS):
+        row = item[0]
+        done += 1
+        if error is not None:
+            print(f"  {row['shortcode']}: {error}", file=sys.stderr)
             counts["failed"] += 1
             continue
 
@@ -158,8 +178,7 @@ def _run_serial(conn, client, rows, frames_per_video: int) -> dict:
             status="ok" if text else "empty",
         )
         counts["described"] += 1
-        print(f"  [{n}/{len(rows)}] {row['shortcode']}: {len(text)} chars",
-              file=sys.stderr)
+        parallel.progress(done, len(prepared), "videos")
 
     return counts
 

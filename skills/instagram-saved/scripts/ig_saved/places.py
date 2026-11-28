@@ -264,11 +264,19 @@ def extract_all(
     found = failed = 0
     workers = workers or parallel.DEFAULT_WORKERS
 
-    def call(row):
-        shortcode = row["shortcode"]
-        evidence, _present = _evidence(conn, shortcode)
-        if not evidence.strip():
-            return None
+    # Evidence is assembled here, on this thread, not inside the workers.
+    # A sqlite3.Connection belongs to the thread that opened it, so a read
+    # from a worker raises ProgrammingError — and parallel.imap would hand
+    # that back as a per-row error, turning a total failure into a run that
+    # looks merely unlucky. Reads stay here; only the request goes wide.
+    prepared = []
+    for row in rows:
+        evidence, _present = _evidence(conn, row["shortcode"])
+        if evidence.strip():
+            prepared.append((row["shortcode"], evidence))
+
+    def call(item):
+        evidence = item[1]
         message = client.messages.create(
             model=MODEL,
             max_tokens=8000,
@@ -281,20 +289,15 @@ def extract_all(
         return json.loads(_text_of(message))
 
     done = 0
-    # Reading the evidence happens inside the worker too. It is a handful of
-    # local SELECTs against a WAL database, which readers may do concurrently.
-    for row, data, error in parallel.imap(call, rows, workers=workers):
+    for item, data, error in parallel.imap(call, prepared, workers=workers):
+        shortcode = item[0]
         done += 1
         if error is not None:
-            print(f"  {row['shortcode']}: {error}", file=sys.stderr)
+            print(f"  {shortcode}: {error}", file=sys.stderr)
             failed += 1
             continue
-        if data is None:
-            continue
-        added = db.save_places(conn, row["shortcode"], data.get("places") or [],
-                               MODEL)
-        found += added
-        parallel.progress(done, len(rows), "posts read")
+        found += db.save_places(conn, shortcode, data.get("places") or [], MODEL)
+        parallel.progress(done, len(prepared), "posts read")
 
     print(f"Found {found} places across {len(rows)} posts ({failed} failed).")
     return {"posts": len(rows), "places": found, "failed": failed}
@@ -435,17 +438,16 @@ def enrich_all(
             return False
         return True
 
-    def write(group, **fields):
+    def write(group, *, searches=0, **fields):
         """Apply one lookup to every row that named the same place.
 
-        Only the row actually searched carries the search count; the others
-        cost nothing, and claiming otherwise would inflate the run total.
+        Only the row actually searched carries the search count. The others
+        cost nothing, and spreading the number across them would inflate the
+        run total by however many duplicates the dedupe found.
         """
-        for i, row in enumerate(group):
+        for n, row in enumerate(group):
             db.save_enrichment(conn, row["id"], model=MODEL,
-                               searches=fields.pop("searches", 0) if i == 0
-                               else 0,
-                               **fields)
+                               searches=searches if n == 0 else 0, **fields)
 
     done = 0
     for group, message, error in parallel.imap(call, groups, workers=workers,
@@ -456,9 +458,7 @@ def enrich_all(
 
         if error is not None:
             print(f"  {name}: {error}", file=sys.stderr)
-            for row in group:
-                db.save_enrichment(conn, row["id"], status="error",
-                                   note=str(error)[:200], model=MODEL)
+            write(group, status="error", note=str(error)[:200])
             failed += len(group)
             continue
 
@@ -468,20 +468,16 @@ def enrich_all(
         search_error = _search_error(message)
         if search_error:
             print(f"  {name}: search error ({search_error})", file=sys.stderr)
-            for i, row in enumerate(group):
-                db.save_enrichment(conn, row["id"], status="error",
-                                   note=f"web search: {search_error}",
-                                   searches=used if i == 0 else 0, model=MODEL)
+            write(group, status="error", note=f"web search: {search_error}",
+                  searches=used)
             failed += len(group)
             continue
 
         try:
             data: dict[str, Any] = json.loads(_text_of(message))
         except json.JSONDecodeError:
-            for i, row in enumerate(group):
-                db.save_enrichment(conn, row["id"], status="error",
-                                   note="unparseable response",
-                                   searches=used if i == 0 else 0, model=MODEL)
+            write(group, status="error", note="unparseable response",
+                  searches=used)
             failed += len(group)
             continue
 
@@ -490,28 +486,27 @@ def enrich_all(
         verified = _verify(source_url, _searched_urls(message))
 
         if not data.get("found") or not address:
-            for i, row in enumerate(group):
-                db.save_enrichment(conn, row["id"], status="not_found",
-                                   note=(data.get("note") or "").strip(),
-                                   website=(data.get("website") or "").strip(),
-                                   searches=used if i == 0 else 0, model=MODEL)
+            write(group, status="not_found",
+                  note=(data.get("note") or "").strip(),
+                  website=(data.get("website") or "").strip(), searches=used)
             print(f"  {name}: not found{shared}", file=sys.stderr)
             continue
 
         if not verified:
             unverified += len(group)
         found += len(group)
-        for i, row in enumerate(group):
+        # The map link is built per row from that row's own spelling of the
+        # name, so a row wording the place differently still links to a search
+        # that matches its label.
+        for n, row in enumerate(group):
             db.save_enrichment(
                 conn, row["id"], address=address,
                 website=(data.get("website") or "").strip(),
-                # Built from each row's own name, so a row spelling the place
-                # differently still gets a map link that matches its label.
                 maps_url=maps_link(row["name"], address),
                 phone=(data.get("phone") or "").strip(),
                 source_url=source_url, verified=verified, status="ok",
                 note=(data.get("note") or "").strip(),
-                searches=used if i == 0 else 0, model=MODEL,
+                searches=used if n == 0 else 0, model=MODEL,
             )
         mark = "" if verified else "  (unverified citation)"
         print(f"  {name}: {address}{mark}{shared}", file=sys.stderr)

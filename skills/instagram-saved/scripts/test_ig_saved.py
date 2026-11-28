@@ -2954,6 +2954,45 @@ def test_every_command_can_actually_be_called():
                 ) from exc
 
 
+def test_place_extraction_survives_its_own_thread_pool():
+    """A sqlite3.Connection belongs to the thread that opened it. extract_all
+    was reading evidence inside the worker, so with the default six workers
+    every post raised ProgrammingError — and because parallel.imap hands an
+    exception back as a per-row error, the run printed a tidy
+    "0 places, N failed" instead of crashing. A total failure that looks
+    merely unlucky is the kind that ships.
+    """
+    from ig_saved import places as places_mod
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg, conn = _places_db(tmp)
+        db.upsert_posts(conn, [
+            Post(shortcode=f"T{i}", url="u", collection="japan",
+                 caption=f"Dinner at Place {i} in Shibuya")
+            for i in range(8)
+        ], ordered=True)
+
+        class FakeMessages:
+            def create(self, **kw):
+                return type("M", (), {"content": [_TextBlock(json.dumps(
+                    {"places": [{"name": "Somewhere", "kind": "restaurant",
+                                 "locality": "Shibuya"}]}))]})()
+
+        real = places_mod._client
+        places_mod._client = lambda c: type("C", (), {"messages": FakeMessages()})()
+        try:
+            # More than one worker is the whole point: at workers=1 the bug
+            # cannot appear, because everything runs on the calling thread.
+            result = places_mod.extract_all(conn, cfg, collection="japan",
+                                            workers=4)
+        finally:
+            places_mod._client = real
+
+        assert result["failed"] == 0, f"workers broke it: {result}"
+        assert result["places"] == 9, result   # 8 new posts + the fixture post
+        assert len(db.places_for(conn, "T0")) == 1
+
+
 def _run() -> int:
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]
